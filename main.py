@@ -12,18 +12,46 @@ from tqdm import tqdm
 from datetime import timedelta
 from pydub import AudioSegment
 from moviepy import VideoFileClip
+from moviepy import VideoFileClip
 from openai import OpenAI
+import shutil
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='[%(asctime)s] [%(levelname)s] %(message)s',
-    handlers=[
-        logging.FileHandler("pysub.log"),
-        logging.StreamHandler()
-    ]
-)
-logger = logging.getLogger(__name__)
+TEMP_DIR = "temp_workspace"
+CHUNKS_DIR = os.path.join(TEMP_DIR, "chunks")
 
+LOGS_DIR = "logs"
+os.makedirs(LOGS_DIR, exist_ok=True)
+
+import warnings
+
+# Suppress warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", message=".*NVIDIA GeForce RTX 5060 Ti.*")
+warnings.filterwarnings("ignore", message=".*Performing inference on CPU when CUDA is available.*")
+warnings.filterwarnings("ignore", message=".*FP16 is not supported on CPU.*")
+
+# Configure logging
+logger = logging.getLogger()
+logger.setLevel(logging.DEBUG)  # Capture everything at root level
+
+# File Handler (Detailed logs including DEBUG)
+file_handler = logging.FileHandler(os.path.join(LOGS_DIR, "pysub.log"), encoding='utf-8')
+file_handler.setLevel(logging.DEBUG)
+file_formatter = logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s')
+file_handler.setFormatter(file_formatter)
+
+# Console Handler (Clean logs, INFO and above only)
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)
+console_formatter = logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s')
+console_handler.setFormatter(console_formatter)
+
+# Remove existing handlers if any
+if logger.hasHandlers():
+    logger.handlers.clear()
+
+logger.addHandler(file_handler)
+logger.addHandler(console_handler)
 # Suppress OpenAI client HTTP logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("openai").setLevel(logging.WARNING)
@@ -37,17 +65,30 @@ def load_config(config_path):
     jsonschema.validate(instance=config, schema=schema)
     return config
 
-def extract_audio(video_path, audio_path="temp_audio.mp3"):
+def setup_temp_dirs():
+    """Cleans up and recreates the temporary workspace directories."""
+    if os.path.exists(TEMP_DIR):
+        try:
+            shutil.rmtree(TEMP_DIR)
+        except Exception as e:
+            logger.warning(f"Could not clean temp dir: {e}")
+    
+    os.makedirs(CHUNKS_DIR, exist_ok=True)
+
+def extract_audio(video_path, audio_path=None):
+    if audio_path is None:
+        audio_path = os.path.join(TEMP_DIR, "temp_audio.mp3")
+        
     clip = VideoFileClip(video_path)
     clip.audio.write_audiofile(audio_path)
     return audio_path
 
-def translate_text(text, target_language, api_key=None, provider="openai", ollama_model="llama3"):
+def translate_text(text, target_language, api_key=None, provider="openai", ollama_model="llama3", ollama_context_length=4096):
     if provider == "openai":
         return translate_with_openai(text, target_language, api_key)
     elif provider == "ollama":
-        result = translate_with_ollama(text, target_language, model=ollama_model)
-        return verify_or_retranslate_ollama(text, result, target_language, model=ollama_model)
+        result = translate_with_ollama(text, target_language, model=ollama_model, context_length=ollama_context_length)
+        return verify_or_retranslate_ollama(text, result, target_language, model=ollama_model, context_length=ollama_context_length)
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -73,7 +114,7 @@ def translate_with_openai(text, target_language, api_key):
     )
     return response.choices[0].message.content.strip()
 
-def translate_with_ollama(text, target_language, model="llama3"):
+def translate_with_ollama(text, target_language, model="llama3", context_length=4096):
     prompt = (
         f"You are a highly accurate and reliable AI translator. "
         f"Your task is to translate the following English sentence into **{target_language}**.\n\n"
@@ -93,9 +134,19 @@ def translate_with_ollama(text, target_language, model="llama3"):
         f"---\nInput:\n{text}\n\n"
         f"Output ({target_language} only):"
     )
+    
+    payload = {
+        "model": model, 
+        "prompt": prompt, 
+        "stream": False,
+        "options": {
+            "num_ctx": context_length
+        }
+    }
+
     response = requests.post(
         "http://localhost:11434/api/generate",
-        json={"model": model, "prompt": prompt, "stream": False}
+        json=payload
     )
     response.raise_for_status()
     return response.json()["response"].strip().strip('"')
@@ -106,6 +157,7 @@ def process_single_video(video_path, srt_path, config, parent_bar=None):
     api_key = config.get("api_key")
     provider = config.get("provider", "openai")
     ollama_model = config.get("ollama_model", "llama3")
+    ollama_model_context_length = config.get("ollama_model_context_length", 4096)
     chunk_duration_sec = config.get("chunk_duration_sec", 60)
     chunk_overlap_sec = config.get("chunk_overlap_sec", 5)
 
@@ -119,6 +171,20 @@ def process_single_video(video_path, srt_path, config, parent_bar=None):
     last_english = None
     offset = 0.0
 
+    # Load model once before processing chunks
+    device_to_use = "cpu"
+    try:
+        # Try to load on GPU first
+        logger.info("Attempting to load Whisper model on GPU...")
+        model = whisper.load_model("base", device="cuda")
+        device_to_use = "cuda"
+        logger.info("🚀 Using CUDA (GPU) for Whisper transcription.")
+    except Exception as e:
+        logger.warning("CUDA not available or compatible. Automatically falling back to CPU.")
+        logger.warning(f"For detailed error info, check {os.path.join(LOGS_DIR, 'pysub.log')}")
+        logger.debug(f"Detailed CUDA error: {e}")
+        model = whisper.load_model("base", device="cpu")
+
     with open(srt_path, "w", encoding="utf-8") as srt_file, tqdm(
         total=len(chunks),
         desc=f"Chunks [{os.path.basename(video_path)}]",
@@ -127,11 +193,11 @@ def process_single_video(video_path, srt_path, config, parent_bar=None):
     ) as chunk_bar:
 
         for i, chunk in enumerate(chunks):
-            chunk_file = f"chunk_{i}.mp3"
+            chunk_file = os.path.join(CHUNKS_DIR, f"chunk_{i}.mp3")
             chunk.export(chunk_file, format="mp3")
 
             try:
-                model = whisper.load_model("base")
+                # Model is already loaded
                 result = model.transcribe(chunk_file, language="en")
             except Exception as e:
                 logger.error(f"❌ Failed to transcribe chunk {i}: {e}")
@@ -158,7 +224,7 @@ def process_single_video(video_path, srt_path, config, parent_bar=None):
 
                     try:
                         content = (
-                            translate_text(english, language, api_key, provider, ollama_model)
+                            translate_text(english, language, api_key, provider, ollama_model, ollama_model_context_length)
                             if translate else english
                         )
                     except Exception as e:
@@ -194,7 +260,7 @@ def process_video_directory(directory_path, config):
             process_single_video(video_path, srt_path, config, parent_bar=video_bar)
             video_bar.update(1)
 
-def verify_or_retranslate_ollama(original_english, translated_text, target_language, model="llama3", max_retries=10):
+def verify_or_retranslate_ollama(original_english, translated_text, target_language, model="llama3", max_retries=10, context_length=4096):
     """Verifies if translation is in the correct script and retries if not."""
     verify_prompt = (
         f"You are a linguistic verification assistant.\n"
@@ -204,9 +270,17 @@ def verify_or_retranslate_ollama(original_english, translated_text, target_langu
     )
     for attempt in range(max_retries + 1):
         try:
+            payload = {
+                "model": model, 
+                "prompt": verify_prompt, 
+                "stream": False,
+                "options": {
+                    "num_ctx": context_length
+                }
+            }
             response = requests.post(
                 "http://localhost:11434/api/generate",
-                json={"model": model, "prompt": verify_prompt, "stream": False}
+                json=payload
             )
             response.raise_for_status()
             answer = response.json()["response"].strip().lower()
@@ -215,7 +289,7 @@ def verify_or_retranslate_ollama(original_english, translated_text, target_langu
                 return translated_text
             else:
                 logger.warning(f"[Verify Attempt {attempt + 1}] Invalid result. Retrying translation...")
-                translated_text = translate_with_ollama(original_english, target_language, model=model)
+                translated_text = translate_with_ollama(original_english, target_language, model=model, context_length=context_length)
         except Exception as e:
             logger.error(f"Verification error: {e}")
             break
@@ -239,8 +313,21 @@ def main():
                 output_path = os.path.join(args.srt_output, os.path.splitext(file)[0] + ".srt")
                 process_single_video(input_path, output_path, config)
     else:
-        process_single_video(args.input, args.srt_output, config)
+        # Single file mode
+        video_dir = os.path.dirname(os.path.abspath(args.input))
+        subs_dir = os.path.join(video_dir, "subs")
+        if not os.path.exists(subs_dir):
+            os.makedirs(subs_dir)
+            
+        # If user provided a specific output name, use it inside the subs folder
+        # unless it is a full path, then respect it.
+        # But for simplicity based on request, let's default to placing result in 'subs' folder
+        filename = os.path.basename(args.srt_output)
+        final_output_path = os.path.join(subs_dir, filename)
+        
+        process_single_video(args.input, final_output_path, config)
 
 if __name__ == "__main__":
+    setup_temp_dirs()
     logger.info("Starting subtitle generation...")
     main()

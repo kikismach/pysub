@@ -197,3 +197,5 @@ cython_debug/
 *.mp4
 *.mp3
 config.json
+logs/
+temp_workspace/

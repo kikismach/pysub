@@ -8,11 +8,12 @@
 
 ## ✨ Features
 
-- 🎧 Audio extraction from `.mp4` videos
+- 🎧 Audio extraction from `.mp4` videos to `.mp3`
 - 📝 Automatic English transcription using OpenAI Whisper
 - 🌐 Optional translation into other languages (e.g. Thai, Isan, etc.)
 - 🔄 Switch between OpenAI or Ollama (local LLM) via config file
-- 📄 Outputs clean `.srt` subtitle files
+- 📄 Outputs clean `.srt` subtitle files (auto-organized in `subs/` folder) in the same directory as the input video.
+- 🧹 Auto-cleaning temporary workspace (`temp_workspace/chunks`)
 - 📦 JSON-based configuration with schema validation
 - 📋 Logging with translation line tracking and error handling
 
@@ -26,23 +27,7 @@ python main.py input_video.mp4 output_subtitles.srt --config config.json
 
 ---
 
-## 🛠️ Configuration
-
-All settings are provided via a JSON config file. Here's an example `config.json`:
-
-```json
-{
-  "translate": true,
-  "target_language": "thai",
-  "api_key": "sk-...",                 // Only needed for OpenAI
-  "provider": "ollama",               // "openai" or "ollama"
-  "ollama_model": "gemma:7b"          // Optional, defaults to "llama3"
-}
-```
-
----
-
-## 📜 Example Output (.srt)
+##  Example Output (.srt)
 
 ```srt
 1
@@ -56,9 +41,54 @@ All settings are provided via a JSON config file. Here's an example `config.json
 
 ---
 
+## ⚡ Quick Start
+
+Follow these steps to set up and run the project:
+
+### 1. 🐍 Environment Setup
+Create and activate a virtual environment to keep dependencies clean.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate
+pip install -r requirements.txt
+```
+
+### 2. 🛠️ Install FFmpeg
+This project requires FFmpeg. You can install it automatically into your virtual environment using the provided script:
+
+```powershell
+# Downloads and installs ffmpeg/ffprobe directly into .venv\Scripts
+powershell -ExecutionPolicy Bypass -File install_ffmpeg_venv.ps1
+```
+
+### 3. ⚙️ Configuration
+Create a `config.json` file in the root directory. You can base it on `config.sample.json`.
+
+**Example `config.json`:**
+```json
+{
+  "translate": true,
+  "target_language": "English",
+  "api_key": "sk-...",                 // Only needed for OpenAI
+  "provider": "ollama",               // "openai" or "ollama"
+  "ollama_model": "qwen3:14b",        // Your specific model
+  "ollama_model_context_length": 8192 // Adjust based on your VRAM (e.g. 4096, 8192, 16384)
+}
+```
+
+### 4. 🚀 Run
+Execute the script pointing to your video file:
+
+```powershell
+python main.py "C:\path\to\video.mp4" "output_filename.srt" --config config.json
+```
+
+---
+
 ## 📦 Dependencies
 
-Install dependencies with:
+Install Python dependencies with:
 
 ```bash
 pip install -r requirements.txt
@@ -74,6 +104,15 @@ openai_whisper==20240930
 Requests==2.32.4
 srt==3.5.3
 ```
+
+### ⚡ Optional: Enable GPU Acceleration (CUDA)
+To make Whisper run much faster on your NVIDIA GPU, uninstall the default torch and install the CUDA-enabled version:
+
+```powershell
+pip uninstall torch torchvision torchaudio
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+```
+*(Note: Use `cu118` or `cu124` depending on your drivers if `cu121` doesn't work)*
 
 ---
 
@@ -97,6 +136,16 @@ Never commit API keys to your repo. Use `.gitignore`, environment variables, or 
 If a key has leaked in Git history, refer to [Removing sensitive data from Git](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
 
 ---
+## 🛠️ Troubleshooting & Logs
+
+**Logs:**  
+Detailed logs, including CUDA/GPU errors and processing details, are saved to: `logs/pysub.log`
+
+**Common Issues:**
+- **CUDA Warning:** If you see "CUDA not available", the script will automatically fallback to CPU. Check logs for details.
+- **FFmpeg Error:** Ensure you ran the `install_ffmpeg_venv.ps1` script.
+
+---
 
 ## 📁 Folder Structure
 
@@ -106,8 +155,12 @@ If a key has leaked in Git history, refer to [Removing sensitive data from Git](
 ├── requirements.txt
 ├── schemas/
 │   └── pysub.schema.json
+├── temp_workspace/    (Created automatically)
+│   ├── temp_audio.mp3
+│   └── chunks/
+├── logs/
+│   └── pysub.log
 ├── output.srt
-├── pysub.log
 ```
 
 ---
